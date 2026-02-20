@@ -54,7 +54,7 @@ import { characterOptions, systemPrompts } from './characters.js';
  */
 async function fetchCollections() {
     try {
-        const response = await fetch('https://wugamlo-vector-store.replit.app/api/collections');
+        const response = await fetch(`${window.location.origin.replace('3001','8080')}/api/collections`);
         const data = await response.json();
         return data.collections;
     } catch (error) {
@@ -73,7 +73,7 @@ async function fetchCollections() {
  */
 async function searchCollection(collectionName, query, limit = 5) {
     try {
-        const response = await fetch(`https://wugamlo-vector-store.replit.app/api/collections/${collectionName}/search`, {
+        const response = await fetch(`${window.location.origin.replace('3001','8080')}/api/collections/${collectionName}/search`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
