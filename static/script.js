@@ -2567,6 +2567,7 @@ function populateModelInfoTable() {
         row.innerHTML = `
             <td class="model-name" title="${model.id}">${model.id}</td>
             <td class="context-tokens">${contextDisplay}</td>
+            <td class="price-cell">${priceDisplay}</td>
             <td class="capability-dot ${model.supportsReasoning ? 'capability-yes' : 'capability-no'}">
                 ${model.supportsReasoning ? '✓' : ''}
             </td>
@@ -2582,7 +2583,6 @@ function populateModelInfoTable() {
             <td class="capability-dot ${model.supportsFunctionCalling ? 'capability-yes' : 'capability-no'}">
                 ${model.supportsFunctionCalling ? '✓' : ''}
             </td>
-            <td class="price-cell">${priceDisplay}</td>
             <td class="price-cell">${cachePriceDisplay}</td>
         `;
 
