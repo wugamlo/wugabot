@@ -2574,9 +2574,6 @@ function populateModelInfoTable() {
             <td class="capability-dot ${model.supportsVision ? 'capability-yes' : 'capability-no'}">
                 ${model.supportsVision ? '✓' : ''}
             </td>
-            <td class="capability-dot ${model.supportsWebSearch ? 'capability-yes' : 'capability-no'}">
-                ${model.supportsWebSearch ? '✓' : ''}
-            </td>
             <td class="capability-dot ${model.optimizedForCode ? 'capability-yes' : 'capability-no'}">
                 ${model.optimizedForCode ? '✓' : ''}
             </td>
