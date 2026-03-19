@@ -558,16 +558,27 @@ function populateModelDropdown(models) {
     candidateModelsSelect.innerHTML = ''; // Clear candidate models dropdown
     synthesisModelSelect.innerHTML = ''; // Clear synthesis models dropdown
 
-    // Filter out offline models and populate both dropdowns with the same models
-    models.filter(model => {
-        // Filter out models where offline is true
-        return !(model.model_spec && model.model_spec.offline === true);
-    }).forEach(model => {
+    // Filter out offline models, sort alphabetically by display name, then populate dropdowns
+    const visibleModels = models
+        .filter(model => {
+            // Filter out models where offline is true
+            return !(model.model_spec && model.model_spec.offline === true);
+        })
+        .map(model => {
+            // Get model capabilities
+            const capabilities = model.model_spec?.capabilities || {};
+            const supportsVision = capabilities.supportsVision === true;
+            // Use display name from model_spec.name, fallback to model.id
+            const displayName = model.model_spec?.name || model.id;
+            return { model, supportsVision, displayName };
+        })
+        .sort((a, b) => a.displayName.localeCompare(b.displayName));
+
+    visibleModels.forEach(({ model, supportsVision, displayName }) => {
         // Get model capabilities
         const capabilities = model.model_spec?.capabilities || {};
         const supportsReasoning = capabilities.supportsReasoning === true;
         const supportsWebSearch = capabilities.supportsWebSearch === true;
-        const supportsVision = capabilities.supportsVision === true;
         const optimizedForCode = capabilities.optimizedForCode === true;
         const supportsFunctionCalling = capabilities.supportsFunctionCalling === true;
         const availableContextTokens = model.model_spec?.availableContextTokens || 0;
@@ -581,10 +592,9 @@ function populateModelDropdown(models) {
         const outputPrice = pricing.output?.diem || 0;
         const cachePriceUsd = pricing.cache_input?.usd || null;
 
-        // Create display text with capability indicators
-        let displayText = model.id;
-        if (supportsReasoning) displayText += ' - Reasoning';
-        if (supportsVision) displayText += ' - Vision';
+        // Create display text with dot indicator for vision
+        const dot = supportsVision ? '●' : '○';
+        const displayText = `${dot} ${displayName}`;
 
         // For settings dropdown
         const option = document.createElement('option');
