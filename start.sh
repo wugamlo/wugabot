@@ -1,5 +1,9 @@
 #!/bin/bash
 cd /Users/pelvispalace/projects/wugabot
+
+# Load secrets from .env so PM2 restarts pick up current keys
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+
 source venv/bin/activate
 export PORT=3001
 

@@ -259,8 +259,8 @@ window.addEventListener('load', () => {
     } else if (synthesisModelSelect) {
         // Set a default synthesis model if none is saved
         setTimeout(() => {
-            synthesisModelSelect.value = 'mistral-31-24b';
-            console.log('Set default synthesis model: mistral-31-24b');
+            synthesisModelSelect.value = 'mistral-small-3-2-24b-instruct';
+            console.log('Set default synthesis model: mistral-small-3-2-24b-instruct');
         }, 1000);
     }
 
@@ -558,11 +558,14 @@ function populateModelDropdown(models) {
     candidateModelsSelect.innerHTML = ''; // Clear candidate models dropdown
     synthesisModelSelect.innerHTML = ''; // Clear synthesis models dropdown
 
-    // Filter out offline models, sort alphabetically by display name, then populate dropdowns
+    // Filter out offline models and e2ee models, sort alphabetically by display name, then populate dropdowns
     const visibleModels = models
         .filter(model => {
             // Filter out models where offline is true
-            return !(model.model_spec && model.model_spec.offline === true);
+            if (model.model_spec && model.model_spec.offline === true) return false;
+            // Filter out models starting with "e2ee"
+            if (model.id.startsWith('e2ee')) return false;
+            return true;
         })
         .map(model => {
             // Get model capabilities
@@ -570,11 +573,38 @@ function populateModelDropdown(models) {
             const supportsVision = capabilities.supportsVision === true;
             // Use display name from model_spec.name, fallback to model.id
             const displayName = model.model_spec?.name || model.id;
-            return { model, supportsVision, displayName };
+            // Models served from a machine of our own (see LOCAL_MODELS in main.py)
+            const isLocal = model.owned_by === 'local';
+            return { model, supportsVision, displayName, isLocal };
         })
         .sort((a, b) => a.displayName.localeCompare(b.displayName));
 
-    visibleModels.forEach(({ model, supportsVision, displayName }) => {
+    // Local backends get their own group at the top, away from the cloud list
+    const localModels = visibleModels.filter(item => item.isLocal);
+    const cloudModels = visibleModels.filter(item => !item.isLocal);
+
+    // Grouped destinations: "Local" first, then the cloud models. When nothing
+    // is local the dropdown stays a plain flat list.
+    const makeTargets = (select) => {
+        if (!localModels.length) return { local: null, cloud: select };
+        const localGroup = document.createElement('optgroup');
+        localGroup.label = 'Local (this Mac)';
+        select.appendChild(localGroup);
+        let cloudGroup = null;
+        if (cloudModels.length) {
+            cloudGroup = document.createElement('optgroup');
+            cloudGroup.label = 'Venice cloud';
+            select.appendChild(cloudGroup);
+        }
+        return { local: localGroup, cloud: cloudGroup };
+    };
+
+    const modelTargets = makeTargets(modelSelect);
+    const headerTargets = makeTargets(headerModelSelect);
+    const targetFor = (targets, isLocal) =>
+        (isLocal && targets.local) ? targets.local : (targets.cloud || targets.local);
+
+    visibleModels.forEach(({ model, supportsVision, displayName, isLocal }) => {
         // Get model capabilities
         const capabilities = model.model_spec?.capabilities || {};
         const supportsReasoning = capabilities.supportsReasoning === true;
@@ -611,7 +641,7 @@ function populateModelDropdown(models) {
         option.dataset.outputPrice = String(outputPrice);
         option.dataset.cachePriceUsd = cachePriceUsd !== null ? String(cachePriceUsd) : '';
         console.log(`Setting model ${model.id} vision support:`, option.dataset.supportsVision);
-        modelSelect.appendChild(option);
+        targetFor(modelTargets, isLocal).appendChild(option);
 
         // For header dropdown
         const headerOption = document.createElement('option');
@@ -623,7 +653,11 @@ function populateModelDropdown(models) {
         headerOption.dataset.optimizedForCode = String(optimizedForCode || false);
         headerOption.dataset.supportsFunctionCalling = String(supportsFunctionCalling || false);
         headerOption.dataset.availableContextTokens = String(availableContextTokens);
-        headerModelSelect.appendChild(headerOption);
+        targetFor(headerTargets, isLocal).appendChild(headerOption);
+
+        // A local machine holds one model at a time, and Expert Mode runs its
+        // candidates in parallel — so local backends are not offered here.
+        if (isLocal) return;
 
         // For candidate models checkboxes
         const candidateDiv = document.createElement('div');
@@ -650,8 +684,8 @@ function populateModelDropdown(models) {
     });
 
     // Set the default value for both dropdowns
-    modelSelect.value = 'mistral-31-24b';
-    headerModelSelect.value = 'mistral-31-24b';
+    modelSelect.value = 'mistral-small-3-2-24b-instruct';
+    headerModelSelect.value = 'mistral-small-3-2-24b-instruct';
 
     // Function to update capability-dependent UI elements
     const updateCapabilityUI = (selectedOption) => {
@@ -760,7 +794,7 @@ async function startStream() {
     // Check if expert mode is enabled
     const expertModeEnabled = document.getElementById('expertModeEnabled').checked;
     const candidateModels = JSON.parse(localStorage.getItem('candidateModels') || '[]');
-    const synthesisModel = localStorage.getItem('synthesisModel') || 'mistral-31-24b';
+    const synthesisModel = localStorage.getItem('synthesisModel') || 'mistral-small-3-2-24b-instruct';
     const showCandidates = document.getElementById('showCandidates').checked;
 
     // Image processing function
@@ -1064,7 +1098,7 @@ async function fetchExpertResponse(messages, botMessage) {
         const candidateCheckboxes = document.getElementById('candidateModels').querySelectorAll('input[type="checkbox"]:checked');
         const candidateModels = Array.from(candidateCheckboxes).map(cb => cb.value);
         const synthesisModelSelect = document.getElementById('synthesisModel');
-        const synthesisModel = synthesisModelSelect.value || 'mistral-31-24b';
+        const synthesisModel = synthesisModelSelect.value || 'mistral-small-3-2-24b-instruct';
         const showCandidates = document.getElementById('showCandidates').checked;
         const maxTokens = parseInt(localStorage.getItem('maxTokens') || '4000');
         const temperature = parseFloat(localStorage.getItem('temperature') || '0.7');

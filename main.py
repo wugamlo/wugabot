@@ -16,6 +16,8 @@ import PyPDF2
 import docx
 import io
 import logging
+import threading
+import time
 
 # Configure logging
 log_level = os.getenv('LOG_LEVEL', 'INFO')
@@ -29,6 +31,199 @@ app = Flask(__name__)
 
 import requests
 
+# ---------------------------------------------------------------------------
+# Backend registry
+# ---------------------------------------------------------------------------
+# Maps a model id to the server that actually serves it. Anything not listed
+# here is a Venice model and goes to api.venice.ai. A local entry is only
+# shown in /models while its server answers the reachability probe, so the
+# dropdown never offers a model that cannot be reached.
+LOCAL_MODELS = {
+    "unsloth/Qwen4-35B-A3B-GGUF": {
+        "base_url": "http://127.0.0.1:8099/v1",
+        "api_key": "local",           # server ignores it; presence keeps OpenAI clients happy
+        "label": "Qwen4 35B A3B (local)",
+        "context": 262144,
+        "max_completion_tokens": 32768,
+        "vision": True,
+        "reasoning": True,
+        "probe_timeout": 1.5,
+    },
+    "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED": {
+        "base_url": "http://127.0.0.1:8100/v1",
+        "api_key": "***",
+        "label": "Qwen4 35B A3B Obliterated (local)",
+        "context": 262144,
+        "max_completion_tokens": 32768,
+        "vision": True,
+        "reasoning": True,
+        "probe_timeout": 1.5,
+    },
+}
+
+VENICE_BASE_URL = "https://api.venice.ai/api/v1"
+
+
+def backend_for(model_id):
+    """Resolve a model id to (chat_url, headers, is_local).
+
+    Local ids resolve via LOCAL_MODELS; everything else falls through to Venice.
+    """
+    cfg = LOCAL_MODELS.get(model_id)
+    if cfg:
+        return (
+            f"{cfg['base_url']}/chat/completions",
+            {
+                "Authorization": f"Bearer {cfg.get('api_key') or 'local'}",
+                "Content-Type": "application/json",
+            },
+            True,
+        )
+    return (
+        f"{VENICE_BASE_URL}/chat/completions",
+        {
+            "Authorization": f"Bearer {os.getenv('VENICE_API_KEY')}",
+            "Content-Type": "application/json",
+        },
+        False,
+    )
+
+
+def local_model_available(model_id, cfg):
+    """True only if the local server answers /models and actually serves model_id."""
+    try:
+        response = requests.get(
+            f"{cfg['base_url']}/models",
+            headers={"Authorization": f"Bearer {cfg.get('api_key') or 'local'}"},
+            timeout=cfg.get("probe_timeout", 1.5),
+        )
+        if response.status_code != 200:
+            logger.info(f"Local backend {model_id} probe: HTTP {response.status_code}")
+            return False
+        served = [m.get("id") for m in (response.json().get("data") or [])]
+        if model_id not in served:
+            logger.info(f"Local backend up but not serving {model_id} (has {served})")
+            return False
+        return True
+    except Exception as e:
+        logger.info(f"Local backend {model_id} unreachable: {e}")
+        return False
+
+
+def local_model_spec(model_id, cfg):
+    """Render a local model in Venice's /v1/models shape so the UI renders it fully."""
+    return {
+        "id": model_id,
+        "object": "model",
+        "type": "text",
+        "owned_by": "local",
+        "model_spec": {
+            "name": cfg["label"],
+            "offline": False,
+            "availableContextTokens": cfg.get("context", 0),
+            "maxCompletionTokens": cfg.get("max_completion_tokens", 32768),
+            "capabilities": {
+                "supportsVision": bool(cfg.get("vision")),
+                "supportsWebSearch": False,   # no web search on a local server
+                "supportsReasoning": bool(cfg.get("reasoning")),
+                "supportsFunctionCalling": False,
+                "optimizedForCode": False,
+                "supportsAudioInput": False,
+            },
+            "pricing": {
+                "input": {"usd": 0, "diem": 0},
+                "output": {"usd": 0, "diem": 0},
+                "cache_input": {"usd": 0, "diem": 0},
+            },
+            "constraints": {"temperature": {"default": 0.7, "min": 0, "max": 2}},
+        },
+    }
+
+
+DEFAULT_MODEL = "mistral-small-3-2-24b-instruct"
+
+# One local machine holds one model at a time, so loading a second one has to
+# wait for the first to let go. The idle-release timers in each Splash server
+# stay untouched; this only makes the switch deterministic.
+_LOCAL_SWITCH_LOCK = threading.Lock()
+
+
+def local_origin(cfg):
+    """Server root for a local backend.
+
+    /status sits at the root; /v1/memory/release sits under /v1 — the two
+    differ, so both paths are spelled out at their call sites.
+    """
+    return cfg["base_url"].rstrip("/").removesuffix("/v1")
+
+
+def local_weights_state(cfg):
+    """(released, restoring) from a local server's /status, or (None, None)."""
+    try:
+        response = requests.get(f"{local_origin(cfg)}/status", timeout=2)
+        if not response.ok:
+            return None, None
+        weights = response.json().get("weights") or {}
+        return weights.get("released"), weights.get("restoring")
+    except Exception as e:
+        logger.info(f"Local status probe failed for {local_origin(cfg)}: {e}")
+        return None, None
+
+
+def release_other_local_models(model_id, wait_seconds=6.0):
+    """Free any other resident local model before this one loads.
+
+    Only meaningful for ids in LOCAL_MODELS, and the target itself is never
+    released. If another server is mid-generation the release is refused
+    (409) and we keep retrying until wait_seconds, then carry on: refusing the
+    user's request because a different session is busy is the worse failure.
+    """
+    if model_id not in LOCAL_MODELS:
+        return
+
+    with _LOCAL_SWITCH_LOCK:
+        for other_id, cfg in LOCAL_MODELS.items():
+            if other_id == model_id:
+                continue
+
+            released, restoring = local_weights_state(cfg)
+            if released is None:
+                continue  # server not running: nothing resident there
+            if released is True or restoring is True:
+                continue
+
+            logger.info(f"Releasing {other_id} before loading {model_id}")
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                try:
+                    response = requests.post(
+                        f"{local_origin(cfg)}/v1/memory/release", timeout=10
+                    )
+                    if response.ok:
+                        break
+                    if response.status_code == 409:
+                        logger.info(
+                            f"{other_id} busy serving a request; retrying release"
+                        )
+                    else:
+                        logger.warning(
+                            f"{other_id} release failed: HTTP {response.status_code} "
+                            f"{response.text[:120]}"
+                        )
+                except Exception as e:
+                    logger.warning(f"Release call failed for {other_id}: {e}")
+                    break  # server unreachable, stop hammering it
+                time.sleep(0.5)
+
+            released, _ = local_weights_state(cfg)
+            if released is True:
+                logger.info(f"{other_id} released; loading {model_id}")
+            else:
+                logger.warning(
+                    f"{other_id} still resident after {wait_seconds}s "
+                    f"(busy?) - continuing with {model_id} anyway"
+                )
+
 @app.route('/models')
 def get_models():
     """
@@ -39,7 +234,7 @@ def get_models():
     """
     try:
         response = requests.get(
-            "https://api.venice.ai/api/v1/models",
+            f"{VENICE_BASE_URL}/models",
             headers={
                 "Authorization": f"Bearer {os.getenv('VENICE_API_KEY')}",
                 "Content-Type": "application/json"
@@ -52,6 +247,14 @@ def get_models():
             # Pass the entire model structure to the client
             # This includes model_spec with offline status and all capabilities
             models.append(model)
+
+        # Merge local backends, but only those that answer the reachability probe.
+        for model_id, cfg in LOCAL_MODELS.items():
+            if local_model_available(model_id, cfg):
+                models.append(local_model_spec(model_id, cfg))
+            else:
+                logger.info(f"Local model {model_id} hidden: server not reachable")
+
         return json.dumps({'models': models})
     except Exception as e:
         logger.error(f"Error fetching models: {str(e)}")
@@ -84,7 +287,17 @@ def chat_expert():
         data = request.json
         messages = data.get('messages', [])
         candidate_models = data.get('candidate_models', [])
-        synthesis_model = data.get('synthesis_model', 'mistral-31-24b')
+        synthesis_model = data.get('synthesis_model', DEFAULT_MODEL)
+
+        # Expert mode runs candidates in parallel and a local machine holds one
+        # model at a time, so local backends are never used here.
+        excluded_local = [m for m in candidate_models if m in LOCAL_MODELS]
+        if excluded_local:
+            logger.info(f"Expert mode: ignoring local models {excluded_local}")
+            candidate_models = [m for m in candidate_models if m not in LOCAL_MODELS]
+        if synthesis_model in LOCAL_MODELS:
+            logger.info(f"Expert mode: local synthesis model refused, using {DEFAULT_MODEL}")
+            synthesis_model = DEFAULT_MODEL
         show_candidates = data.get('show_candidates', False)
         temperature = data.get('temperature', 0.7)
         max_completion_tokens = data.get('max_completion_tokens', 8000)
@@ -125,13 +338,15 @@ def chat_expert():
                     "temperature": temperature,
                     "stream": False  # Non-streaming for candidates
                 }
-                
+
+                # Route to whichever server actually serves this model
+                url, headers, is_local = backend_for(model)
+                if is_local:
+                    payload.pop('venice_parameters', None)
+
                 response = requests.post(
-                    "https://api.venice.ai/api/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {os.getenv('VENICE_API_KEY')}",
-                        "Content-Type": "application/json"
-                    },
+                    url,
+                    headers=headers,
                     json=payload,
                     timeout=120
                 )
@@ -230,13 +445,14 @@ Please provide a synthesized response that incorporates the strengths of each ca
             "stream": False
         }
         
+        synthesis_url, synthesis_headers, synthesis_is_local = backend_for(synthesis_model)
+        if synthesis_is_local:
+            synthesis_payload.pop('venice_parameters', None)
+
         try:
             synthesis_response = requests.post(
-                "https://api.venice.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {os.getenv('VENICE_API_KEY')}",
-                    "Content-Type": "application/json"
-                },
+                synthesis_url,
+                headers=synthesis_headers,
                 json=synthesis_payload,
                 timeout=180
             )
@@ -337,14 +553,20 @@ def chat_stream():
                 payload["venice_parameters"]["enable_web_citations"] = True
                 payload["venice_parameters"]["include_search_results_in_stream"] = True
 
-            # Make request to Venice API
-            logger.debug(f"Sending request to Venice API with payload: {json.dumps(payload)}")
+            # Route to whichever server actually serves this model
+            url, headers, is_local = backend_for(model)
+            if is_local:
+                # Local servers have no Venice extensions and no web search
+                payload.pop('venice_parameters', None)
+                # One model per machine: free whichever other local model is
+                # resident so two cannot be loaded at once.
+                release_other_local_models(model)
+
+            # Make request to the resolved backend
+            logger.debug(f"Sending request to {url} with payload: {json.dumps(payload)}")
             response = requests.post(
-                "https://api.venice.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {os.getenv('VENICE_API_KEY')}",
-                    "Content-Type": "application/json"
-                },
+                url,
+                headers=headers,
                 json=payload,
                 stream=True
             )
@@ -493,7 +715,7 @@ def chat_stream():
 
     return Response(
         generate(
-            model=data.get('model', 'mistral-31-24b'),
+            model=data.get('model', 'mistral-small-3-2-24b-instruct'),
             messages=data.get('messages', []),
             temperature=temperature,
             max_completion_tokens=max_completion_tokens,
